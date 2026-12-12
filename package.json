@@ -6,13 +6,22 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/*.test.js",
+    "lint": "eslint src tests *.config.js",
+    "format": "prettier --write src tests *.js *.html *.md",
+    "format:check": "prettier --check src tests *.js *.html *.md",
+    "test:browser": "playwright test"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.66.0",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.2",
     "vite": "^8.3.0"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.117.2",
     "phaser": "^4.2.1"
   }
 }
