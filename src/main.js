@@ -162,7 +162,7 @@ class PlatformScene extends Phaser.Scene {
     this.questLog=this.add.text(0,0,questLogText(this.progress),{fontFamily:'monospace',fontSize:'10px',color:'#ffffff',backgroundColor:'#18232f',padding:{x:8,y:6},lineSpacing:3}).setScrollFactor(0).setDepth(101)
     this.livesHud=this.add.text(16,82,'',{fontFamily:'monospace',fontSize:'22px',color:'#ff5264',backgroundColor:'#18232f',padding:{x:8,y:4}}).setScrollFactor(0).setDepth(101)
     this.updateLivesHud()
-    this.layoutHud(); this.scale.on('resize',this.layoutHud,this)
+    this.layoutHud(); this.scale.on('resize',this.layoutHud,this); this.scale.on('resize',this.layoutChallengeUI,this)
     this.notice=this.add.text(400,265,'',{fontFamily:'monospace',fontSize:'17px',color:'#fff4c0',backgroundColor:'#18232f',padding:{x:14,y:10},align:'center'}).setOrigin(.5).setScrollFactor(0).setDepth(300).setVisible(false)
     this.dialogOpen=false; this.puzzleOpen=false
     this.space=this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE)
@@ -201,6 +201,7 @@ this.events.once('shutdown',()=>{
   this.scale.off('resize',this.onTouchResize)
   this.scale.off('resize',this.layoutCompletionUI,this)
   this.scale.off('resize',this.layoutGameOverUI,this)
+  this.scale.off('resize',this.layoutChallengeUI,this)
 
   this.touch.left=false
   this.touch.right=false
@@ -222,19 +223,54 @@ this.events.once('shutdown',()=>{
   }
   showChallenge(question,choices,correct,onWin,options={}){
     this.puzzleOpen=true;this.challengeFn=onWin;this.challengeWrongFn=options.onIncorrect||null
-    this.notice.setText(`${question}\n\n1  ${choices[0]}\n2  ${choices[1]}\n3  ${choices[2]}\n\nPress 1, 2, or 3`).setVisible(true)
+    this.challengeQuestion=question
+    this.challengeChoices=choices
+    this.challengePanel=this.add.rectangle(0,0,700,320,0x18232f,.98).setStrokeStyle(4,0xffdf83).setScrollFactor(0).setDepth(299)
+    this.notice.setText(`${question}\n\nChoose an answer (or press 1, 2, or 3)`).setDepth(300).setVisible(true)
+    this.challengeChoiceButtons=choices.map((choice,index)=>{
+      const button=this.add.text(0,0,`${index+1}. ${choice}`,{
+        fontFamily:'monospace',fontSize:'17px',color:'#ffffff',backgroundColor:'#31566a',
+        padding:{x:12,y:12},align:'center',wordWrap:{width:640},
+      }).setOrigin(.5).setScrollFactor(0).setDepth(301).setInteractive({useHandCursor:true})
+      button.on('pointerdown',()=>this.answer(index+1))
+      return button
+    })
+    this.layoutChallengeUI()
     this.physics.world.pause()
+  }
+  layoutChallengeUI(){
+    if(!this.challengePanel?.active||!this.notice?.active||!this.challengeChoiceButtons?.length)return
+    const width=this.scale.width,height=this.scale.height,cx=width/2,cy=height/2
+    const panelWidth=Math.max(180,Math.min(760,width-24))
+    const panelHeight=Math.max(200,Math.min(360,height-20))
+    this.challengePanel.setPosition(cx,cy).setSize(panelWidth,panelHeight)
+    this.notice.setPosition(cx,cy-panelHeight/2+44).setWordWrapWidth(Math.max(140,panelWidth-36))
+    const buttonWidth=Math.max(150,panelWidth-36)
+    const gap=6,headerReserve=Math.min(88,panelHeight*.28)
+    const buttonHeight=Math.max(36,Math.min(72,(panelHeight-headerReserve-16-gap*2)/3))
+    const firstY=cy-panelHeight/2+headerReserve+buttonHeight/2
+    this.challengeChoiceButtons.forEach((button,index)=>{
+      button.setFixedSize(buttonWidth,buttonHeight).setWordWrapWidth(Math.max(110,buttonWidth-24))
+      button.setPadding(12,Math.max(8,(buttonHeight-24)/2),12,Math.max(8,(buttonHeight-24)/2))
+      button.setPosition(cx,firstY+index*(buttonHeight+gap))
+      if(button.input?.hitArea){button.input.hitArea.width=buttonWidth;button.input.hitArea.height=buttonHeight}
+    })
+  }
+  clearChallengeUI(){
+    this.challengePanel?.destroy();this.challengePanel=null
+    this.challengeChoiceButtons?.forEach(button=>button.destroy())
+    this.challengeChoiceButtons=[]
   }
   answer(n){
     if(!this.puzzleOpen)return
     const right=this.level.correct+1
     if(n===right){
       const fn=this.challengeFn;this.puzzleOpen=false;this.challengeFn=null;this.challengeWrongFn=null
-      this.physics.world.resume();this.notice.setVisible(false);fn?.()
+      this.clearChallengeUI();this.physics.world.resume();this.notice.setVisible(false);fn?.()
     } else {
       const wrongFn=this.challengeWrongFn
       wrongFn?.()
-      if(!this.gameOver)this.notice.setText(`${this.level.question}\n\nNot quite. Try again:\n1  ${this.level.choices[0]}\n2  ${this.level.choices[1]}\n3  ${this.level.choices[2]}`)
+      if(!this.gameOver)this.notice.setText(`${this.challengeQuestion}\n\nNot quite. Choose again (or press 1, 2, or 3).`)
     }
   }
   updateLivesHud(){
@@ -262,6 +298,7 @@ this.events.once('shutdown',()=>{
   }
   showGameOver(){
     this.gameOver=true;this.puzzleOpen=false;this.challengeFn=null;this.challengeWrongFn=null
+    this.clearChallengeUI()
     this.physics.world.pause()
     this.gameOverPanel=this.add.rectangle(0,0,500,190,0x18232f,.98).setStrokeStyle(4,0xff5264).setScrollFactor(0).setDepth(390)
     this.gameOverText=this.add.text(0,0,'GAME OVER\nAll lives lost. Restart this level?',{fontFamily:'monospace',fontSize:'18px',color:'#fff4c0',align:'center',lineSpacing:8}).setOrigin(.5).setScrollFactor(0).setDepth(391)
