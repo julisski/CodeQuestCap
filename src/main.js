@@ -6,13 +6,29 @@ const SAVE_KEY = 'codequest-progress'
 const DEFAULT_PROGRESS = {
   syntaxFragment: false, loopRune: false, apiCompass: false, hiddenByte: false,
   chestSyntaxFragment: false, chestLoopRune: false, coins: 0, mapNode: 'camp',
-  completedLevels: [],
+  completedLevels: [], masteredLevels: [], completedChallenges: [], monsterProgress: {},
 }
 function loadProgress() {
   try {
     const old = JSON.parse(localStorage.getItem(SAVE_KEY) || '{}')
-    const progress = { ...DEFAULT_PROGRESS, ...old, completedLevels: Array.isArray(old.completedLevels) ? old.completedLevels : [] }
+    const progress = {
+      ...DEFAULT_PROGRESS,
+      ...old,
+      completedLevels: Array.isArray(old.completedLevels) ? old.completedLevels : [],
+      // Older saves used completedLevels to unlock the next world. Keep those
+      // worlds available when upgrading to the explicit mastery system.
+      masteredLevels: Array.isArray(old.masteredLevels) ? old.masteredLevels : (Array.isArray(old.completedLevels) ? old.completedLevels : []),
+      completedChallenges: Array.isArray(old.completedChallenges) ? old.completedChallenges : [],
+      monsterProgress: old.monsterProgress && typeof old.monsterProgress === 'object' && !Array.isArray(old.monsterProgress) ? old.monsterProgress : {},
+    }
     progress.completedLevels = [...new Set(progress.completedLevels.filter(id => ['village','peaks','docks'].includes(id)))]
+    progress.masteredLevels = [...new Set(progress.masteredLevels.filter(id => ['village','peaks','docks'].includes(id)))]
+    for (const [levelId,reward] of [['village','syntaxFragment'],['peaks','loopRune'],['docks','apiCompass']]) {
+      if (progress[reward] && !progress.completedChallenges.includes(`${levelId}:reward`)) progress.completedChallenges.push(`${levelId}:reward`)
+    }
+    progress.monsterProgress = Object.fromEntries(Object.entries(progress.monsterProgress)
+      .filter(([levelId]) => LEVELS.some(level => level.id === levelId))
+      .map(([levelId,defeated]) => [levelId,[...new Set((Array.isArray(defeated) ? defeated : []).filter(id => Number.isInteger(id) && id >= 0 && id < LEVELS.find(level => level.id === levelId).enemyXs.length))]]))
     if (typeof old.mapNode !== 'string') {
       progress.mapNode = progress.completedLevels.includes('docks') ? 'docks'
         : progress.completedLevels.includes('peaks') ? 'docks'
@@ -43,11 +59,11 @@ const LEVELS = [
     platforms: [[300,370,150],[560,300,130],[850,360,160],[1160,290,140],[1450,370,130],[1740,310,150],[2060,370,150],[2360,290,140],[2670,350,170],[3000,290,160]], gaps: [[460,550],[1010,1140],[1580,1710],[2210,2330],[2860,2980]], blocks: [[610,228],[1510,278],[2420,218]], coinRows: [[330,335,4],[600,265,3],[900,325,4],[1800,275,4],[2730,315,4]], enemyXs: [760,1390,1990,2780], checkpoint: 1800 },
 ]
 
-function isLevelPassed(progress, levelId) {
-  return progress.completedLevels.includes(levelId)
+function isLevelMastered(progress, levelId) {
+  return progress.masteredLevels.includes(levelId)
 }
 function isLevelUnlocked(progress, levelIndex) {
-  return LEVELS.slice(0, levelIndex).every(level => isLevelPassed(progress, level.id))
+  return LEVELS.slice(0, levelIndex).every(level => isLevelMastered(progress, level.id))
 }
 
 class PlatformScene extends Phaser.Scene {
@@ -63,8 +79,11 @@ class PlatformScene extends Phaser.Scene {
     this.puzzleOpen = false
     this.dialogOpen = false
     this.challengeFn = null
+    this.challengeWrongFn = null
     this.activeBlock = null
     this.respawnX = null
+    this.lives = 5
+    this.gameOver = false
 
     this.level = LEVELS[this.levelIndex]
     this.progress = loadProgress()
@@ -113,9 +132,25 @@ class PlatformScene extends Phaser.Scene {
     this.level.coinRows.forEach(([x,y,count]) => { for(let i=0;i<count;i++) { const coin=this.add.circle(x+i*30,y,9,0xffdc62).setStrokeStyle(2,0x9b672e); this.physics.add.existing(coin,true); this.coins.add(coin) } })
     this.physics.add.overlap(this.player,this.coins,(_p,coin)=>{ if(!coin.active)return; coin.destroy(); this.progress.coins=(this.progress.coins||0)+1; saveProgress(this.progress); this.refreshQuest() })
     this.enemies = this.physics.add.group({allowGravity:true})
-    this.level.enemyXs.forEach((x,i)=>{ const e=this.add.rectangle(x,432,26,23,i%2?0x8e5fb7:0xd75a55).setStrokeStyle(3,0x512d38); this.physics.add.existing(e); e.body.setBounce(0).setCollideWorldBounds(false).setVelocityX(i%2?55:-55); e.body.setSize(24,21); e.setData('alive',true) })
-    this.physics.add.collider(this.enemies,this.platforms)
-    this.physics.add.collider(this.player,this.enemies,(p,e)=>{ if(!e.getData('alive'))return; if(p.body.velocity.y>80 && p.y<e.y-6){e.setData('alive',false);e.body.enable=false;this.tweens.add({targets:e,alpha:0,scaleY:.2,duration:160,onComplete:()=>e.destroy()});p.body.setVelocityY(-300)} else this.hurtPlayer() },null,this)
+    this.defeatedMonsters = new Set(this.progress.monsterProgress[this.level.id] || [])
+    this.level.enemyXs.forEach((x,i)=>{
+      if(this.defeatedMonsters.has(i))return
+      const e=this.add.rectangle(x,432,30,30,i%2?0x8e5fb7:0xd75a55).setStrokeStyle(3,0x512d38)
+      this.physics.add.existing(e)
+      this.enemies.add(e)
+      e.body.setAllowGravity(false).setImmovable(true).setVelocity(0,0)
+      // The visible monster stays small; its tall body prevents jumping over it.
+      e.body.setSize(30,500)
+      e.setData('alive',true);e.setData('monsterIndex',i);e.setData('battleOpen',false)
+    })
+    this.physics.add.collider(this.player,this.enemies,(_p,e)=>{
+      if(!e.getData('alive')||e.getData('battleOpen')||this.puzzleOpen||this.gameOver)return
+      e.setData('battleOpen',true)
+      const monsterIndex=e.getData('monsterIndex')
+      this.showChallenge(this.level.question,this.level.choices,this.level.correct,()=>this.defeatMonster(e),{
+        onIncorrect:()=>this.loseLifeToMonster(monsterIndex),
+      })
+    },null,this)
     this.challenge = this.add.rectangle(this.level.length-180,425,44,100,0x67cc82).setStrokeStyle(3,0x276341).setDepth(1)
     this.add.text(this.level.length-180,390,'EXIT',{fontFamily:'monospace',fontSize:'12px',color:'#ffffff'}).setOrigin(.5).setDepth(2)
     this.physics.add.existing(this.challenge,true)
@@ -125,6 +160,8 @@ class PlatformScene extends Phaser.Scene {
     this.add.text(16,14,this.level.name,{fontFamily:'monospace',fontSize:'17px',color:'#ffffff',backgroundColor:'#233746',padding:{x:8,y:5}}).setScrollFactor(0).setDepth(100)
     this.hud=this.add.text(16,52,'← → / A D move   SPACE / ↑ jump   E challenge',{fontFamily:'monospace',fontSize:'12px',color:'#ffffff',backgroundColor:'#233746',padding:{x:7,y:5}}).setScrollFactor(0).setDepth(100)
     this.questLog=this.add.text(0,0,questLogText(this.progress),{fontFamily:'monospace',fontSize:'10px',color:'#ffffff',backgroundColor:'#18232f',padding:{x:8,y:6},lineSpacing:3}).setScrollFactor(0).setDepth(101)
+    this.livesHud=this.add.text(16,82,'',{fontFamily:'monospace',fontSize:'22px',color:'#ff5264',backgroundColor:'#18232f',padding:{x:8,y:4}}).setScrollFactor(0).setDepth(101)
+    this.updateLivesHud()
     this.layoutHud(); this.scale.on('resize',this.layoutHud,this)
     this.notice=this.add.text(400,265,'',{fontFamily:'monospace',fontSize:'17px',color:'#fff4c0',backgroundColor:'#18232f',padding:{x:14,y:10},align:'center'}).setOrigin(.5).setScrollFactor(0).setDepth(300).setVisible(false)
     this.dialogOpen=false; this.puzzleOpen=false
@@ -163,6 +200,7 @@ this.events.once('shutdown',()=>{
   this.scale.off('resize',this.layoutHud,this)
   this.scale.off('resize',this.onTouchResize)
   this.scale.off('resize',this.layoutCompletionUI,this)
+  this.scale.off('resize',this.layoutGameOverUI,this)
 
   this.touch.left=false
   this.touch.right=false
@@ -179,24 +217,89 @@ this.events.once('shutdown',()=>{
     this.tweens.add({targets:block,y:block.y-8,duration:70,yoyo:true})
     const reward=this.level.reward
     if(reward==='syntaxFragment'&&!this.progress.syntaxFragment || reward==='loopRune'&&!this.progress.loopRune || reward==='apiCompass'&&!this.progress.apiCompass){
-      this.puzzleOpen=true;this.activeBlock=block;this.showChallenge(this.level.question,this.level.choices,this.level.correct,()=>{this.progress[reward]=true;saveProgress(this.progress);this.refreshQuest();this.toast(`Correct! ${reward==='syntaxFragment'?'Syntax Fragment':reward==='loopRune'?'Loop Rune':'API Compass'} unlocked.`)})
+      this.puzzleOpen=true;this.activeBlock=block;this.showChallenge(this.level.question,this.level.choices,this.level.correct,()=>{this.progress[reward]=true;this.recordChallenge(`${this.level.id}:reward`);this.refreshQuest();this.toast(`Correct! ${reward==='syntaxFragment'?'Syntax Fragment':reward==='loopRune'?'Loop Rune':'API Compass'} unlocked.`)})
     } else {this.progress.coins=(this.progress.coins||0)+1;saveProgress(this.progress);this.refreshQuest();this.toast('A bonus byte!')}
   }
-  showChallenge(question,choices,correct,onWin){
-    this.puzzleOpen=true;this.challengeFn=onWin
+  showChallenge(question,choices,correct,onWin,options={}){
+    this.puzzleOpen=true;this.challengeFn=onWin;this.challengeWrongFn=options.onIncorrect||null
     this.notice.setText(`${question}\n\n1  ${choices[0]}\n2  ${choices[1]}\n3  ${choices[2]}\n\nPress 1, 2, or 3`).setVisible(true)
     this.physics.world.pause()
   }
-  answer(n){if(!this.puzzleOpen)return;const right=this.level.correct+1;if(n===right){const fn=this.challengeFn;this.puzzleOpen=false;this.physics.world.resume();this.notice.setVisible(false);fn?.()}else this.notice.setText(`${this.level.question}\n\nNot quite. Try again:\n1  ${this.level.choices[0]}\n2  ${this.level.choices[1]}\n3  ${this.level.choices[2]}`)}
+  answer(n){
+    if(!this.puzzleOpen)return
+    const right=this.level.correct+1
+    if(n===right){
+      const fn=this.challengeFn;this.puzzleOpen=false;this.challengeFn=null;this.challengeWrongFn=null
+      this.physics.world.resume();this.notice.setVisible(false);fn?.()
+    } else {
+      const wrongFn=this.challengeWrongFn
+      wrongFn?.()
+      if(!this.gameOver)this.notice.setText(`${this.level.question}\n\nNot quite. Try again:\n1  ${this.level.choices[0]}\n2  ${this.level.choices[1]}\n3  ${this.level.choices[2]}`)
+    }
+  }
+  updateLivesHud(){
+    if(this.livesHud?.active)this.livesHud.setText(`${'♥ '.repeat(this.lives)}${'♡ '.repeat(5-this.lives)}`)
+  }
+  recordChallenge(challengeId){
+    if(!this.progress.completedChallenges.includes(challengeId))this.progress.completedChallenges.push(challengeId)
+    saveProgress(this.progress)
+  }
+  defeatMonster(monster){
+    if(!monster?.active||!monster.getData('alive'))return
+    const index=monster.getData('monsterIndex')
+    monster.setData('alive',false);monster.body.enable=false
+    this.defeatedMonsters.add(index)
+    this.progress.monsterProgress[this.level.id]=[...this.defeatedMonsters]
+    this.recordChallenge(`${this.level.id}:monster:${index}`)
+    this.tweens.add({targets:monster,alpha:0,scaleY:.2,duration:160,onComplete:()=>monster.destroy()})
+    this.player.body.setVelocityY(-240)
+  }
+  loseLifeToMonster(monsterIndex){
+    if(this.gameOver)return
+    this.lives=Math.max(0,this.lives-1);this.updateLivesHud()
+    console.info('[CodeQuest] Incorrect monster answer; life lost',{level:this.level.id,monsterIndex,lives:this.lives})
+    if(this.lives===0)this.showGameOver()
+  }
+  showGameOver(){
+    this.gameOver=true;this.puzzleOpen=false;this.challengeFn=null;this.challengeWrongFn=null
+    this.physics.world.pause()
+    this.gameOverPanel=this.add.rectangle(0,0,500,190,0x18232f,.98).setStrokeStyle(4,0xff5264).setScrollFactor(0).setDepth(390)
+    this.gameOverText=this.add.text(0,0,'GAME OVER\nAll lives lost. Restart this level?',{fontFamily:'monospace',fontSize:'18px',color:'#fff4c0',align:'center',lineSpacing:8}).setOrigin(.5).setScrollFactor(0).setDepth(391)
+    this.restartButton=this.add.text(0,0,'RESTART LEVEL',{fontFamily:'monospace',fontSize:'15px',color:'#ffffff',backgroundColor:'#36794c',padding:{x:16,y:10}}).setOrigin(.5).setScrollFactor(0).setDepth(392).setInteractive({useHandCursor:true})
+    this.restartButton.on('pointerdown',()=>this.restartCurrentLevel())
+    this.layoutGameOverUI();this.scale.on('resize',this.layoutGameOverUI,this)
+    this.input.keyboard?.once('keydown-ENTER',()=>this.restartCurrentLevel())
+  }
+  layoutGameOverUI(){
+    if(!this.gameOverPanel?.active)return
+    const cx=this.scale.width/2,cy=this.scale.height/2
+    this.gameOverPanel.setPosition(cx,cy).setSize(Math.min(540,this.scale.width-24),190)
+    this.gameOverText.setPosition(cx,cy-24)
+    this.restartButton.setPosition(cx,cy+48)
+  }
+  restartCurrentLevel(){
+    if(!this.gameOver)return
+    this.progress.monsterProgress[this.level.id]=[]
+    saveProgress(this.progress)
+    this.scene.restart({mapNode:this.entryMapNode||this.level.id})
+  }
+  allMonstersDefeated(){return this.defeatedMonsters.size===this.level.enemyXs.length}
   toast(text){this.notice.setText(text).setVisible(true);this.time.delayedCall(1700,()=>{if(!this.puzzleOpen)this.notice.setVisible(false)})}
   refreshQuest(){this.questLog.setText(questLogText(this.progress))}
   hurtPlayer(){this.player.setPosition(this.respawnX,400);this.player.body.setVelocity(0,0);this.toast('Checkpoint reached. Keep going!')}
   finishLevel(){
     if(this.levelDone)return
+    if(!this.allMonstersDefeated()){
+      if(!this.exitBlockedMessageShown){
+        this.exitBlockedMessageShown=true
+        this.toast('Defeat every monster before reaching the exit!')
+      }
+      return
+    }
     if(!this.progress[this.level.reward]){
       this.showChallenge(this.level.question,this.level.choices,this.level.correct,()=>{
         this.progress[this.level.reward]=true
-        saveProgress(this.progress)
+        this.recordChallenge(`${this.level.id}:reward`)
         this.refreshQuest()
         this.finishLevel()
       })
@@ -206,7 +309,8 @@ this.events.once('shutdown',()=>{
     this.levelDone=true
     this.returningToMap=false
     this.progress.completedLevels=[...new Set([...this.progress.completedLevels,this.level.id])]
-    this.progress.mapNode=this.level.id
+    this.progress.masteredLevels=[...new Set([...this.progress.masteredLevels,this.level.id])]
+    this.progress.mapNode=this.entryMapNode || this.level.id
     // Persist the pass and next map location before presenting the transition action.
     const persisted=saveProgress(this.progress)
     console.info('[CodeQuest trace] Passed level progress saved',{
@@ -219,7 +323,7 @@ this.events.once('shutdown',()=>{
 
     this.completionPanel=this.add.rectangle(0,0,500,170,0x18232f,.98)
       .setStrokeStyle(4,0xffdf83).setScrollFactor(0).setDepth(290)
-    this.notice.setText(`${this.level.name} COMPLETE!\nChallenge passed. Your next route is unlocked.`)
+    this.notice.setText(`${this.level.name} MASTERED!\nEvery monster defeated. Your next route is unlocked.`)
       .setDepth(301).setVisible(true)
     this.returnButton=this.add.text(0,0,'RETURN TO WORLD MAP',{
       fontFamily:'monospace',fontSize:'15px',color:'#ffffff',
@@ -266,6 +370,10 @@ layoutCompletionUI(){
       return
     }
     this.returningToMap=true
+    // A completed run has ended. Keep the persistent challenge history and
+    // mastery, but let a later replay spawn every monster again.
+    this.progress.monsterProgress[this.level.id]=[]
+    saveProgress(this.progress)
     this.time.delayedCall(1200, () => {
   if (this.scene.isActive() && !this.scene.manager.isActive('WorldMapScene')) {
     console.error('[CodeQuest] Map transition did not complete. Allowing another attempt.')
@@ -303,6 +411,7 @@ layoutCompletionUI(){
   }
   nextMapNode(){return this.level.id==='village'?'peaks':this.level.id==='peaks'?'docks':'docks'}
   update(){
+    if(this.gameOver)return
     if(this.puzzleOpen){for(let i=1;i<=3;i++){if(Phaser.Input.Keyboard.JustDown(this.keys[['one','two','three'][i-1]]))this.answer(i)}return}
     if(this.levelDone)return
     const body=this.player.body
@@ -313,9 +422,8 @@ layoutCompletionUI(){
     const jump=Phaser.Input.Keyboard.JustDown(this.space)||Phaser.Input.Keyboard.JustDown(this.up)||this.touch.jump
     if(jump&&body.blocked.down)body.setVelocityY(-510)
     this.touch.jump=false
-    if(Phaser.Input.Keyboard.JustDown(this.eKey)&&Phaser.Math.Distance.Between(this.player.x,this.player.y,this.challenge.x,this.challenge.y)<100){this.showChallenge(this.level.question,this.level.choices,this.level.correct,()=>{this.progress[this.level.reward]=true;saveProgress(this.progress);this.refreshQuest();this.toast('Challenge solved! Reward unlocked.')})}
+    if(Phaser.Input.Keyboard.JustDown(this.eKey)&&Phaser.Math.Distance.Between(this.player.x,this.player.y,this.challenge.x,this.challenge.y)<100){this.showChallenge(this.level.question,this.level.choices,this.level.correct,()=>{this.progress[this.level.reward]=true;this.recordChallenge(`${this.level.id}:reward`);this.refreshQuest();this.toast('Challenge solved! Reward unlocked.')})}
     if(this.player.y>610)this.hurtPlayer()
-    for(const enemy of this.enemies.getChildren()){if(enemy.active&&enemy.body.blocked.left)enemy.body.setVelocityX(65);if(enemy.active&&enemy.body.blocked.right)enemy.body.setVelocityX(-65)}
   }
 }
 
@@ -368,7 +476,7 @@ class WorldMapScene extends Phaser.Scene {
     this.nodes.forEach((node,i)=>{
       const levelIndex=node.id==='village'?0:node.id==='peaks'?1:node.id==='docks'?2:null
       const unlocked=levelIndex===null||isLevelUnlocked(this.progress,levelIndex)
-      const done=node.id==='village'&&isLevelPassed(this.progress,'village')||node.id==='peaks'&&isLevelPassed(this.progress,'peaks')||node.id==='docks'&&isLevelPassed(this.progress,'docks')
+      const done=node.id==='village'&&isLevelMastered(this.progress,'village')||node.id==='peaks'&&isLevelMastered(this.progress,'peaks')||node.id==='docks'&&isLevelMastered(this.progress,'docks')
       const color=done?0x6cda76:unlocked?0x439de0:0x58616a
       const marker=this.add.circle(node.x,node.y,done?18:16,color).setStrokeStyle(4,0xfff0ad).setDepth(5)
       if(unlocked)marker.setInteractive({useHandCursor:true}).on('pointerdown',()=>this.travelTo(node))
@@ -382,16 +490,25 @@ class WorldMapScene extends Phaser.Scene {
     this.preview=this.add.container(0,0).setScrollFactor(0).setDepth(200).setVisible(false)
     this.preview.add(this.add.rectangle(0,0,370,116,0x1d3442,.96).setStrokeStyle(3,0xffe08a))
     this.previewName=this.add.text(-169,-43,'',{fontFamily:'monospace',fontSize:'15px',color:'#fff4c0'});this.previewDesc=this.add.text(-169,-15,'',{fontFamily:'monospace',fontSize:'11px',color:'#fff',wordWrap:{width:330}})
-    this.previewButton=this.add.text(92,28,'PLAY',{fontFamily:'monospace',fontSize:'13px',color:'#fff',backgroundColor:'#36794c',padding:{x:14,y:7}}).setInteractive({useHandCursor:true})
-    this.preview.add([this.previewName,this.previewDesc,this.previewButton]);this.onPlaySelected=()=>{
-  const target=this.selectedNode?.scene
-  if(target){
-    this.scene.start(target,{
-      fromMap:true,
-      mapNode:this.selectedNode.id
-    })
-  }
-}
+    this.previewButton=this.add.text(92,28,'PLAY',{fontFamily:'monospace',fontSize:'13px',color:'#fff',backgroundColor:'#36794c',padding:{x:14,y:7}})
+      .setInteractive({useHandCursor:true})
+    this.preview.add([this.previewName,this.previewDesc,this.previewButton])
+    this.onPlaySelected=()=>{
+      const node=this.selectedNode
+      const target=node?.scene
+      console.info('[CodeQuest] PLAY clicked', {node:node?.id,target,inputEnabled:this.input.enabled})
+      if(!node||!target){
+        console.error('[CodeQuest] PLAY has no selected level scene', {node})
+        return
+      }
+      try {
+        this.scene.start(target,{fromMap:true,mapNode:node.id})
+        console.info('[CodeQuest] Level scene start queued', {target})
+      } catch(error) {
+        console.error('[CodeQuest] Failed to start selected level', {target,error})
+      }
+    }
+    this.previewButton.on('pointerdown',this.onPlaySelected)
     this.quest=this.add.text(16,0,questLogText(this.progress),{fontFamily:'monospace',fontSize:'10px',color:'#fff',backgroundColor:'#20384a',padding:{x:8,y:6},lineSpacing:3}).setScrollFactor(0).setDepth(100)
     this.layoutMapHud();this.scale.on('resize',this.layoutMapHud,this)
     const help=this.add.text(18,0,'Tap a lit marker to travel. New routes open as you complete levels.',{fontFamily:'monospace',fontSize:'11px',color:'#fff',backgroundColor:'#294f3d',padding:{x:8,y:5}}).setScrollFactor(0).setDepth(100);this.help=help
